@@ -4,3 +4,4 @@ pillow
 numpy
 pandas
 onnxruntime
+python-multipart
