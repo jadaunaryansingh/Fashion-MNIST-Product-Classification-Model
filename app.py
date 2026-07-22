@@ -258,6 +258,23 @@ async def predict(file: UploadFile = File(...)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Inference error: {str(e)}")
 
+
+@app.get('/health')
+def health():
+    """Simple health endpoint to verify what runtime is available."""
+    runtime = 'none'
+    if TORCH_AVAILABLE:
+        runtime = 'torch'
+    elif ONNX_AVAILABLE:
+        runtime = 'onnx'
+
+    return {
+        'status': 'ok',
+        'runtime': runtime,
+        'torch_available': TORCH_AVAILABLE,
+        'onnx_available': ONNX_AVAILABLE
+    }
+
 @app.get("/api/samples")
 def get_samples():
     try:
