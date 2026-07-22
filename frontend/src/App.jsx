@@ -24,11 +24,11 @@ function App() {
   const [activeSampleId, setActiveSampleId] = useState(null);
   const [showFineGrained, setShowFineGrained] = useState(false);
 
-  const API_BASE = import.meta.env.VITE_API_BASE_URL || (
-    window.location.origin === 'http://localhost:5173' 
-      ? 'http://localhost:8000' 
-      : 'https://fashion-mnist-product-classification.onrender.com'
-  );
+  const API_BASE = import.meta.env.VITE_API_BASE_URL !== undefined
+    ? import.meta.env.VITE_API_BASE_URL
+    : (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+      ? (window.location.port === '5173' ? 'http://localhost:8000' : '')
+      : '';
 
   const fetchSamples = async () => {
     try {
