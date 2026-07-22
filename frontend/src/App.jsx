@@ -24,9 +24,11 @@ function App() {
   const [activeSampleId, setActiveSampleId] = useState(null);
   const [showFineGrained, setShowFineGrained] = useState(false);
 
-  const API_BASE = window.location.origin === 'http://localhost:5173' 
-    ? 'http://localhost:8000' 
-    : window.location.origin;
+  const API_BASE = import.meta.env.VITE_API_BASE_URL || (
+    window.location.origin === 'http://localhost:5173' 
+      ? 'http://localhost:8000' 
+      : 'https://fashion-mnist-product-classification.onrender.com'
+  );
 
   const fetchSamples = async () => {
     try {

@@ -68,16 +68,50 @@ def load_model():
     except ModuleNotFoundError as e:
         print(f"PyTorch not available: {e}")
         TORCH_AVAILABLE = False
-        # Try to load an ONNX model as a fallback when torch isn't installed
+        # Try to load an ONNX model as a fallback when torch isn't installed.
         try:
             import onnxruntime as ort
             global ONNX_AVAILABLE, onnx_session
             onnx_path = "best_product_classifier.onnx"
+
+            # If ONNX not present locally, try downloading from ONNX_MODEL_URL env var
+            if not os.path.exists(onnx_path):
+                onnx_url = os.environ.get('ONNX_MODEL_URL')
+                if onnx_url:
+                    # Download with retries and exponential backoff
+                    import time
+                    try:
+                        import requests
+                        print(f"Attempting to download ONNX model from {onnx_url}...")
+                        max_attempts = 5
+                        backoff = 2
+                        for attempt in range(1, max_attempts + 1):
+                            try:
+                                r = requests.get(onnx_url, timeout=30)
+                                r.raise_for_status()
+                                with open(onnx_path, 'wb') as f:
+                                    f.write(r.content)
+                                print(f"Saved ONNX model to {onnx_path}")
+                                break
+                            except Exception as de:
+                                print(f"Attempt {attempt} failed: {de}")
+                                if attempt == max_attempts:
+                                    print("Exceeded max download attempts; giving up.")
+                                else:
+                                    sleep_time = backoff ** attempt
+                                    print(f"Retrying in {sleep_time}s...")
+                                    time.sleep(sleep_time)
+                    except Exception as de:
+                        print(f"Failed to download ONNX model from {onnx_url}: {de}")
+
             if os.path.exists(onnx_path):
-                onnx_session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
-                ONNX_AVAILABLE = True
-                print(f"Loaded ONNX model from {onnx_path}")
-                return 'onnx'
+                try:
+                    onnx_session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+                    ONNX_AVAILABLE = True
+                    print(f"Loaded ONNX model from {onnx_path}")
+                    return 'onnx'
+                except Exception as loe:
+                    print(f"Failed to create ONNX InferenceSession: {loe}")
             else:
                 print("ONNX model file not found.")
         except Exception as oe:
@@ -175,7 +209,6 @@ async def predict(file: UploadFile = File(...)):
         image_mirrored = ImageOps.mirror(image)
 
         if TORCH_AVAILABLE and classifier_model is not None:
-            # local import of torch (should be available if TORCH_AVAILABLE)
             import torch
 
             input_tensor = preprocess(image).unsqueeze(0).to(device)
@@ -189,10 +222,9 @@ async def predict(file: UploadFile = File(...)):
                 probs_mirrored = torch.softmax(outputs_mirrored, dim=1)[0]
 
         elif ONNX_AVAILABLE and onnx_session is not None:
-            # Prepare numpy inputs for ONNXRuntime
             def to_onnx_input(pil_img):
                 arr = pil_img.resize((224, 224)).convert('RGB')
-                arr = np.asarray(arr).astype(np.float32) / 255.0
+                arr = np.asarray(arr, dtype=np.float32) / 255.0
                 mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
                 std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
                 arr = (arr - mean) / std
@@ -206,7 +238,6 @@ async def predict(file: UploadFile = File(...)):
             out = onnx_session.run(None, {input_name: input_np})[0]
             out_m = onnx_session.run(None, {input_name: input_np_m})[0]
 
-            # softmax
             def softmax_np(x):
                 e = np.exp(x - np.max(x, axis=1, keepdims=True))
                 return e / e.sum(axis=1, keepdims=True)
@@ -214,27 +245,21 @@ async def predict(file: UploadFile = File(...)):
             probs = softmax_np(out)[0]
             probs_mirrored = softmax_np(out_m)[0]
 
-            # convert to same interface as torch probabilities (torch tensor like)
-            # we'll wrap into numpy arrays and later build scores accordingly
-            probs = probs
-            probs_mirrored = probs_mirrored
-
         else:
             raise HTTPException(status_code=503, detail="No available runtime for inference.")
-            
-            probabilities = (probs + probs_mirrored) / 2.0
-            confidence, pred_class_idx = torch.max(probabilities, dim=0)
-            
-        # `probabilities` may be a torch tensor or a numpy array
-        try:
-            # torch tensor
-            import torch as _torch
-            if isinstance(probabilities, _torch.Tensor):
-                scores = {class_names[i]: float(probabilities[i].item()) for i in range(len(class_names))}
-            else:
-                scores = {class_names[i]: float(probabilities[i]) for i in range(len(class_names))}
-        except Exception:
+
+        probabilities = (probs + probs_mirrored) / 2.0
+
+        if isinstance(probabilities, np.ndarray):
+            pred_class_idx = int(np.argmax(probabilities))
+            confidence = float(probabilities[pred_class_idx])
             scores = {class_names[i]: float(probabilities[i]) for i in range(len(class_names))}
+        else:
+            import torch as _torch
+            confidence, pred_class_idx_tensor = _torch.max(probabilities, dim=0)
+            pred_class_idx = int(pred_class_idx_tensor.item())
+            confidence = float(confidence.item())
+            scores = {class_names[i]: float(probabilities[i].item()) for i in range(len(class_names))}
         
         macro_scores = {}
         for fine_class, score in scores.items():
@@ -250,8 +275,8 @@ async def predict(file: UploadFile = File(...)):
         return {
             "predicted_macro": best_macro_class,
             "macro_confidence": best_macro_confidence,
-            "predicted_fine": class_names[pred_class_idx.item()],
-            "fine_confidence": float(confidence.item()),
+            "predicted_fine": class_names[pred_class_idx],
+            "fine_confidence": confidence,
             "macro_probabilities": dict(sorted_macro_scores),
             "fine_probabilities": dict(sorted_fine_scores)
         }

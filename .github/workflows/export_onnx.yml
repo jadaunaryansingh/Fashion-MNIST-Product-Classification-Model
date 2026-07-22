@@ -26,11 +26,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch torchvision onnx onnxruntime
 
+      - name: Download checkpoint from CHECKPOINT_URL (if provided)
+        if: ${{ secrets.CHECKPOINT_URL != '' }}
+        env:
+          CHECKPOINT_URL: ${{ secrets.CHECKPOINT_URL }}
+        run: |
+          echo "Downloading checkpoint from $CHECKPOINT_URL"
+          curl -L -o best_product_classifier.pth "$CHECKPOINT_URL"
+          ls -lh best_product_classifier.pth || true
+
       - name: Export ONNX (if checkpoint exists)
         run: |
           if [ -f best_product_classifier.pth ]; then
+            echo "Found .pth checkpoint, exporting..."
             python scripts/export_to_onnx.py --input best_product_classifier.pth --output best_product_classifier.onnx
           elif [ -f best_product_classifier.pkl ]; then
+            echo "Found .pkl checkpoint, exporting..."
             python scripts/export_to_onnx.py --input best_product_classifier.pkl --output best_product_classifier.onnx
           else
             echo "No checkpoint found (best_product_classifier.pth or .pkl) — skipping export"
