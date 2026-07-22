@@ -107,3 +107,30 @@ Karan Dubey
 ## 📄 License
 
 This project is open source and available under the MIT License.
+
+## ONNX & Deployment
+
+If your deployment environment (for example Vercel serverless) cannot install PyTorch, convert the model to ONNX and use `onnxruntime` for inference.
+
+1. Export to ONNX locally (requires PyTorch installed locally):
+
+```bash
+python scripts/export_to_onnx.py --input best_product_classifier.pth --output best_product_classifier.onnx
+```
+
+2. Install runtime deps on the server (see `requirements.txt`).
+
+3. Run the FastAPI server:
+
+```bash
+uvicorn app:app --host 0.0.0.0 --port 8000
+```
+
+Dockerfile (ONNX-focused): the included `Dockerfile` uses `onnxruntime` so it's lightweight compared to shipping PyTorch. Build and run:
+
+```bash
+docker build -t fashion-classifier:latest .
+docker run -p 8000:8000 fashion-classifier:latest
+```
+
+If you need GPU acceleration with PyTorch, deploy to a GPU-enabled host or build a container image that installs the appropriate PyTorch CUDA wheels.

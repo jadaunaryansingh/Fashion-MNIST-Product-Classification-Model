@@ -15,6 +15,8 @@ TORCH_AVAILABLE = False
 classifier_model = None
 preprocess = None
 device = None
+ONNX_AVAILABLE = False
+onnx_session = None
 
 app = FastAPI(title="Fashion Product Classifier API")
 
@@ -66,6 +68,20 @@ def load_model():
     except ModuleNotFoundError as e:
         print(f"PyTorch not available: {e}")
         TORCH_AVAILABLE = False
+        # Try to load an ONNX model as a fallback when torch isn't installed
+        try:
+            import onnxruntime as ort
+            global ONNX_AVAILABLE, onnx_session
+            onnx_path = "best_product_classifier.onnx"
+            if os.path.exists(onnx_path):
+                onnx_session = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+                ONNX_AVAILABLE = True
+                print(f"Loaded ONNX model from {onnx_path}")
+                return 'onnx'
+            else:
+                print("ONNX model file not found.")
+        except Exception as oe:
+            print(f"ONNXRuntime not available or failed to load: {oe}")
         return None
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -107,7 +123,7 @@ except Exception as e:
 
 @app.post("/api/predict")
 async def predict(file: UploadFile = File(...)):
-    if not TORCH_AVAILABLE or classifier_model is None:
+    if (not TORCH_AVAILABLE or classifier_model is None) and not ONNX_AVAILABLE:
         raise HTTPException(status_code=503, detail="Classifier model/runtime not available on this server. Consider deploying with PyTorch, or convert the model to ONNX and use onnxruntime.")
         
     try:
@@ -157,24 +173,68 @@ async def predict(file: UploadFile = File(...)):
         
     try:
         image_mirrored = ImageOps.mirror(image)
-        
-        # local import of torch (should be available if TORCH_AVAILABLE)
-        import torch
 
-        input_tensor = preprocess(image).unsqueeze(0).to(device)
-        input_tensor_mirrored = preprocess(image_mirrored).unsqueeze(0).to(device)
+        if TORCH_AVAILABLE and classifier_model is not None:
+            # local import of torch (should be available if TORCH_AVAILABLE)
+            import torch
 
-        with torch.no_grad():
-            outputs = classifier_model(input_tensor)
-            outputs_mirrored = classifier_model(input_tensor_mirrored)
+            input_tensor = preprocess(image).unsqueeze(0).to(device)
+            input_tensor_mirrored = preprocess(image_mirrored).unsqueeze(0).to(device)
 
-            probs = torch.softmax(outputs, dim=1)[0]
-            probs_mirrored = torch.softmax(outputs_mirrored, dim=1)[0]
+            with torch.no_grad():
+                outputs = classifier_model(input_tensor)
+                outputs_mirrored = classifier_model(input_tensor_mirrored)
+
+                probs = torch.softmax(outputs, dim=1)[0]
+                probs_mirrored = torch.softmax(outputs_mirrored, dim=1)[0]
+
+        elif ONNX_AVAILABLE and onnx_session is not None:
+            # Prepare numpy inputs for ONNXRuntime
+            def to_onnx_input(pil_img):
+                arr = pil_img.resize((224, 224)).convert('RGB')
+                arr = np.asarray(arr).astype(np.float32) / 255.0
+                mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+                std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+                arr = (arr - mean) / std
+                arr = arr.transpose(2, 0, 1)
+                return arr[np.newaxis, :]
+
+            input_np = to_onnx_input(image)
+            input_np_m = to_onnx_input(image_mirrored)
+
+            input_name = onnx_session.get_inputs()[0].name
+            out = onnx_session.run(None, {input_name: input_np})[0]
+            out_m = onnx_session.run(None, {input_name: input_np_m})[0]
+
+            # softmax
+            def softmax_np(x):
+                e = np.exp(x - np.max(x, axis=1, keepdims=True))
+                return e / e.sum(axis=1, keepdims=True)
+
+            probs = softmax_np(out)[0]
+            probs_mirrored = softmax_np(out_m)[0]
+
+            # convert to same interface as torch probabilities (torch tensor like)
+            # we'll wrap into numpy arrays and later build scores accordingly
+            probs = probs
+            probs_mirrored = probs_mirrored
+
+        else:
+            raise HTTPException(status_code=503, detail="No available runtime for inference.")
             
             probabilities = (probs + probs_mirrored) / 2.0
             confidence, pred_class_idx = torch.max(probabilities, dim=0)
             
-        scores = {class_names[i]: float(probabilities[i]) for i in range(len(class_names))}
+        # `probabilities` may be a torch tensor or a numpy array
+        try:
+            # torch tensor
+            import torch as _torch
+            if isinstance(probabilities, _torch.Tensor):
+                scores = {class_names[i]: float(probabilities[i].item()) for i in range(len(class_names))}
+            else:
+                scores = {class_names[i]: float(probabilities[i]) for i in range(len(class_names))}
+        except Exception:
+            scores = {class_names[i]: float(probabilities[i]) for i in range(len(class_names))}
         
         macro_scores = {}
         for fine_class, score in scores.items():
