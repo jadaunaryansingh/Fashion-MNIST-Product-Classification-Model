@@ -1,0 +1,48 @@
+name: Export PyTorch checkpoint to ONNX
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [ main ]
+    paths:
+      - 'best_product_classifier.pth'
+      - 'best_product_classifier.pkl'
+      - 'scripts/export_to_onnx.py'
+
+jobs:
+  export_onnx:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision onnx onnxruntime
+
+      - name: Export ONNX (if checkpoint exists)
+        run: |
+          if [ -f best_product_classifier.pth ]; then
+            python scripts/export_to_onnx.py --input best_product_classifier.pth --output best_product_classifier.onnx
+          elif [ -f best_product_classifier.pkl ]; then
+            python scripts/export_to_onnx.py --input best_product_classifier.pkl --output best_product_classifier.onnx
+          else
+            echo "No checkpoint found (best_product_classifier.pth or .pkl) — skipping export"
+            exit 0
+          fi
+
+      - name: Commit ONNX back to repo
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add best_product_classifier.onnx || true
+          git commit -m "Add exported ONNX model" || echo "No changes to commit"
+          git push origin HEAD:main || echo "Push failed"
