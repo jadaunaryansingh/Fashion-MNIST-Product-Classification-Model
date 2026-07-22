@@ -1,13 +1,20 @@
 import io
 import os
-import torch
-import torch.nn as nn
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from torchvision import models, transforms
+from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageOps
 import numpy as np
+
+# Lazy-load heavy ML libs (torch, torchvision) inside `load_model` so
+# the module can import successfully in environments where torch isn't
+# installed (e.g. some serverless platforms). If torch isn't present
+# we keep `classifier_model` as None and return 503 from inference.
+TORCH_AVAILABLE = False
+classifier_model = None
+preprocess = None
+device = None
 
 app = FastAPI(title="Fashion Product Classifier API")
 
@@ -18,6 +25,18 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get('/favicon.ico')
+async def favicon():
+    # Serve frontend favicon if present, otherwise return no-content so browsers stop requesting.
+    ico_path = os.path.join('frontend', 'public', 'favicon.ico')
+    png_path = os.path.join('frontend', 'public', 'favicon.png')
+    if os.path.exists(ico_path):
+        return FileResponse(ico_path)
+    if os.path.exists(png_path):
+        return FileResponse(png_path)
+    return Response(status_code=204)
 
 class_names = [
     "T-shirt/top", "Trouser", "Pullover", "Dress", "Coat",
@@ -37,43 +56,59 @@ macro_mapping = {
     "Bag": "Accessories & Bags"
 }
 
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f"FastAPI using device: {device}")
-
 def load_model():
+    global TORCH_AVAILABLE, classifier_model, preprocess, device
+    try:
+        import torch
+        import torch.nn as nn
+        from torchvision import models, transforms
+        TORCH_AVAILABLE = True
+    except ModuleNotFoundError as e:
+        print(f"PyTorch not available: {e}")
+        TORCH_AVAILABLE = False
+        return None
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"FastAPI using device: {device}")
+
     model = models.mobilenet_v3_large(weights=None)
     model.classifier[3] = nn.Linear(model.classifier[3].in_features, 10)
-    
+
     model_path = "best_product_classifier.pkl"
     if not os.path.exists(model_path):
         model_path = "best_product_classifier.pth"
-        
+
     if not os.path.exists(model_path):
         raise FileNotFoundError("Model weight file not found. Please train the model first.")
-        
+
     print(f"Loading weights from {model_path}...")
     state_dict = torch.load(model_path, map_location=device)
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
+
+    # store preprocess so inference can use it
+    preprocess = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    ])
+
+    classifier_model = model
     return model
 
+
+# Attempt to load model, but don't let a missing torch break module import.
 try:
-    classifier_model = load_model()
+    _ = load_model()
 except Exception as e:
     print(f"Error loading model: {e}")
     classifier_model = None
 
-preprocess = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-])
-
 @app.post("/api/predict")
 async def predict(file: UploadFile = File(...)):
-    if classifier_model is None:
-        raise HTTPException(status_code=500, detail="Classifier model is not loaded.")
+    if not TORCH_AVAILABLE or classifier_model is None:
+        raise HTTPException(status_code=503, detail="Classifier model/runtime not available on this server. Consider deploying with PyTorch, or convert the model to ONNX and use onnxruntime.")
         
     try:
         contents = await file.read()
@@ -123,13 +158,16 @@ async def predict(file: UploadFile = File(...)):
     try:
         image_mirrored = ImageOps.mirror(image)
         
+        # local import of torch (should be available if TORCH_AVAILABLE)
+        import torch
+
         input_tensor = preprocess(image).unsqueeze(0).to(device)
         input_tensor_mirrored = preprocess(image_mirrored).unsqueeze(0).to(device)
-        
+
         with torch.no_grad():
             outputs = classifier_model(input_tensor)
             outputs_mirrored = classifier_model(input_tensor_mirrored)
-            
+
             probs = torch.softmax(outputs, dim=1)[0]
             probs_mirrored = torch.softmax(outputs_mirrored, dim=1)[0]
             
